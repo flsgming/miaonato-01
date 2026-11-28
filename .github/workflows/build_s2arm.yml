@@ -121,7 +121,6 @@ jobs:
 
           echo "=== S2Arm.app Resources layout ==="
           ls -la "$PWD/S2Arm.app/Contents/Resources" || true
-          find "$PWD/S2Arm.app/Contents" -maxdepth 4 \( -name "main.py" -o -name "s2armctl" -o -name "python3" \) 2>/dev/null || true
 
       - name: Download Game, Update, DLC & Keys
         env:
@@ -237,21 +236,25 @@ jobs:
           JOBS_MAIN="$(find "$ROOT/S2Arm.app/Contents" -type f -path "*/pack/jobs/main.py" 2>/dev/null | head -n 1 || true)"
           test -n "$JOBS_MAIN"
           ENGINE_DIR="$(dirname "$(dirname "$(dirname "$JOBS_MAIN")")")"
+          RUNTIME_DIR="$(find "$ROOT/S2Arm.app/Contents/Resources" -maxdepth 2 -type d -iname "Runtime" 2>/dev/null | head -n 1 || true)"
 
           echo "Bundled Python: $S2A_PY"
           echo "Engine dir: $ENGINE_DIR"
+          echo "Runtime dir: ${RUNTIME_DIR:-none}"
           echo "Jobs main: $JOBS_MAIN"
 
           mkdir -p "$ROOT/s2arm_lib" "$ROOT/s2arm_data" "$ROOT/s2arm_export"
-          export S2A_PY ENGINE_DIR JOBS_MAIN
+          export S2A_PY ENGINE_DIR RUNTIME_DIR JOBS_MAIN
 
           "$S2A_PY" - <<'PY'
-          import inspect, json, os, shutil, subprocess, sys
+          import json, os, re, shutil, subprocess, sys, uuid
           from pathlib import Path
 
           root = Path(os.environ["ROOT"])
           engine_dir = Path(os.environ["ENGINE_DIR"])
+          runtime_dir = os.environ.get("RUNTIME_DIR") or ""
           jobs_main = Path(os.environ["JOBS_MAIN"])
+          jobs_dir = jobs_main.parent
           export_mode = os.environ["EXPORT_MODE"]
           prod_keys = Path(os.environ["PROD_KEYS"])
           lib_dir = root / "s2arm_lib"
@@ -262,38 +265,49 @@ jobs:
               if p.is_file() and p.suffix.lower() in (".nsp", ".xci", ".nsz", ".xcz")
           )
 
-          sys.path.insert(0, str(engine_dir))
-          print("=== Inspecting pack/jobs/main.py ===")
-          help_proc = subprocess.run([sys.executable, str(jobs_main), "--help"], capture_output=True, text=True)
-          print("STDOUT:", help_proc.stdout[:2000])
-          print("STDERR:", help_proc.stderr[:2000])
+          def dump_schema(files):
+              print("\n=== Auto-detected request keys in pack/jobs ===")
+              for fname in files:
+                  fp = jobs_dir / fname
+                  if not fp.is_file():
+                      continue
+                  txt = fp.read_text(encoding="utf-8", errors="ignore")
+                  keys = sorted(set(re.findall(r'(?:\br|c\.r|req|request)\s*(?:\.get\(\s*|\[)["\']([^"\']+)["\']', txt)))
+                  print(f"  [{fname}] keys: {keys}")
 
-          src_text = jobs_main.read_text(encoding="utf-8", errors="ignore")
-          for ln in src_text.splitlines():
-              if any(k in ln for k in ("def ", "op ==", "op in", "\"import\"", "\"export\"", "\"ipa\"", "\"keys\"", "argparse", "add_argument")):
-                  print("  [main.py]", ln[:160])
+          def run_job(operation, extra, tag):
+              task_id = f"ci-{tag}-{uuid.uuid4().hex[:8]}"
+              payload = {
+                  "taskId": task_id,
+                  "task": task_id,
+                  "operation": operation,
+                  "privateRoot": str(data_dir),
+                  "private_root": str(data_dir),
+                  "library": str(lib_dir),
+                  "libraryRoot": str(lib_dir),
+                  "engineRoot": str(engine_dir),
+                  "engine": str(engine_dir),
+                  "appRoot": str(root / "S2Arm.app"),
+                  "resourcesRoot": str(root / "S2Arm.app" / "Contents" / "Resources"),
+              }
+              if runtime_dir:
+                  payload["runtimeRoot"] = runtime_dir
+                  payload["runtime"] = runtime_dir
+              payload.update(extra)
 
-          # Also inspect available job modules under pack/jobs/
-          jobs_dir = jobs_main.parent
-          print("=== pack/jobs/ modules ===", sorted(p.name for p in jobs_dir.glob("*.py")))
-
-          # Copy prod.keys into standard S2Arm locations (data_dir and lib_dir)
-          for dst_parent in (data_dir / "keys", lib_dir / "keys", data_dir, lib_dir):
-              dst_parent.mkdir(parents=True, exist_ok=True)
-              shutil.copy2(prod_keys, dst_parent / "prod.keys")
-
-          # Try invoking pack.jobs.main via JSON request protocol (import -> export/ipa)
-          def run_job(payload, tag):
               req_path = root / f"req_{tag}.json"
               req_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
               env = os.environ.copy()
               env["PYTHONPATH"] = str(engine_dir)
-              env["S2ARM_DATA_DIR"] = str(data_dir)
-              env["S2ARM_LIBRARY_DIR"] = str(lib_dir)
-              print(f"\n=== Running S2Arm job [{tag}] ===")
-              print(json.dumps(payload, ensure_ascii=False))
+              env["PYTHONUTF8"] = "1"
+              if runtime_dir:
+                  bin_dir = str(Path(runtime_dir) / "bin")
+                  if os.path.isdir(bin_dir):
+                      env["PATH"] = bin_dir + ":" + env.get("PATH", "")
+
+              print(f"\n=== Running S2Arm job [{tag}] (operation={operation}) ===")
               proc = subprocess.run(
-                  [sys.executable, str(jobs_main), str(req_path)],
+                  [sys.executable, str(jobs_main), "run", "--request", str(req_path)],
                   env=env,
                   text=True,
                   capture_output=True,
@@ -305,56 +319,74 @@ jobs:
                   print(proc.stderr[-4000:], file=sys.stderr)
               return proc.returncode
 
-          base_req = {
-              "library": str(lib_dir),
-              "dataDir": str(data_dir),
-              "data_dir": str(data_dir),
-              "keysPath": str(prod_keys),
-              "keys": str(prod_keys),
-          }
+          # Print schema summary up front for easy debugging if anything differs
+          dump_schema(["core.py", "library.py", "ipa.py", "export_plan.py", "main.py"])
 
-          # Step A: Import game files + keys
-          imp_req = dict(base_req, op="import", paths=[str(p) for p in game_files], files=[str(p) for p in game_files])
-          rc = run_job(imp_req, "import")
+          # 1) Setup library
+          rc = run_job("setup", {"path": str(lib_dir), "libraryPath": str(lib_dir)}, "setup")
           if rc != 0:
-              print("::error::Bước import qua pack/jobs/main.py chưa khớp schema phiên bản S2Arm này. Xem phần [main.py] ở log trên để chỉnh đúng tên tham số!")
+              print("::warning::setup trả mã lỗi, tiếp tục thử bước keys & import...")
+
+          # 2) Import prod.keys
+          rc = run_job("keys", {
+              "path": str(prod_keys),
+              "keysPath": str(prod_keys),
+              "source": str(prod_keys),
+              "files": [str(prod_keys)],
+          }, "keys")
+          if rc != 0:
+              print("::error::Bước keys thất bại! Xem danh sách [core.py]/[library.py] keys phía trên.")
               sys.exit(rc)
 
-          # Discover imported title ID from catalog.json if present
+          # 3) Import game files (partialResults=True để 1 DLC hỏng không làm hủy cả game)
+          rc = run_job("import", {
+              "paths": [str(p) for p in game_files],
+              "sources": [str(p) for p in game_files],
+              "files": [str(p) for p in game_files],
+              "partialResults": True,
+          }, "import")
+          if rc != 0:
+              print("::error::Bước import thất bại! Xem danh sách [library.py] keys phía trên.")
+              sys.exit(rc)
+
+          # Discover imported Title ID from catalog/library
           tid = None
-          for cat in list(lib_dir.rglob("catalog*.json")) + list(data_dir.rglob("catalog*.json")):
+          for cat in list(lib_dir.rglob("*.json")) + list(data_dir.rglob("*.json")):
               try:
-                  obj = json.loads(cat.read_text(encoding="utf-8", errors="ignore"))
-                  txt = json.dumps(obj)
-                  import re
+                  txt = cat.read_text(encoding="utf-8", errors="ignore")
                   m = re.search(r'"(0100[0-9A-Fa-f]{12}|0400[0-9A-Fa-f]{12})"', txt)
                   if m:
                       tid = m.group(1).upper()
-                      print(f"Detected imported Title ID from {cat}: {tid}")
+                      print(f"Detected Title ID from {cat}: {tid}")
                       break
               except Exception:
                   pass
 
-          # Step B: Export universal (.s2arm + .img) or standalone (.ipa)
-          exp_req = dict(
-              base_req,
-              op="export" if export_mode == "universal" else "ipa",
-              titleId=tid,
-              title_id=tid,
-              mode=export_mode,
-              standalone=(export_mode == "standalone"),
-              selfSign=True,
-              self_sign=True,
-              outputDir=str(export_dir),
-              outDir=str(export_dir),
-              dest=str(export_dir),
-          )
-          rc = run_job(exp_req, "export")
+          if not tid:
+              print("::error::Không tìm thấy Title ID nào trong thư viện sau khi import!")
+              sys.exit(1)
+
+          # 4) Build IPA / Export (.s2arm + .img or standalone .ipa)
+          op_name = "export" if export_mode == "universal" else "ipa"
+          rc = run_job(op_name, {
+              "game": tid,
+              "titleId": tid,
+              "programId": tid,
+              "mode": export_mode,
+              "packaging": "standalone" if export_mode == "standalone" else "universal",
+              "standalone": (export_mode == "standalone"),
+              "selfSign": True,
+              "signMode": "self",
+              "devices": [],
+              "outputDir": str(export_dir),
+              "destination": str(export_dir),
+              "dest": str(export_dir),
+          }, "export")
           if rc != 0:
-              print("::error::Bước export qua pack/jobs/main.py chưa khớp schema phiên bản S2Arm này. Xem phần [main.py] ở log trên để chỉnh đúng tên tham số!")
+              print("::error::Bước export/ipa thất bại! Xem danh sách [ipa.py]/[export_plan.py] keys phía trên.")
               sys.exit(rc)
 
-          # Collect output artifacts (.s2arm, .img, .ipa)
+          # Collect outputs (.s2arm, .img, .ipa)
           out_dir = root / "out_s2arm"
           found = 0
           for search_root in (export_dir, lib_dir):
