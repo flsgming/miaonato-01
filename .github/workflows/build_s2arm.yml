@@ -119,9 +119,6 @@ jobs:
           rm -f S2Arm-mac-arm64.dmg
           xattr -dr com.apple.quarantine "$PWD/S2Arm.app" 2>/dev/null || true
 
-          echo "=== S2Arm.app Resources layout ==="
-          ls -la "$PWD/S2Arm.app/Contents/Resources" || true
-
       - name: Download Game, Update, DLC & Keys
         env:
           GAME_URL: ${{ secrets.GAME_URL }}
@@ -289,14 +286,15 @@ jobs:
                       break
                   except Exception:
                       pass
-          print(f"Auto-detected request schema: {schema_val!r}")
+          print(f"Auto-detected request schema: {schema_val!r}", flush=True)
 
-          # Locate optional directories inside S2Arm.app/Contents/Resources
           shell_dir = next((str(p) for p in res_dir.rglob("*") if p.is_dir() and p.name.lower() in ("shell", "ios-shell", "iosshell")), "")
           fonts_dir = next((str(p) for p in res_dir.rglob("*") if p.is_dir() and p.name.lower() == "fonts"), "")
-          print(f"Detected shell_dir={shell_dir or 'none'}, fonts_dir={fonts_dir or 'none'}")
+          print(f"Detected shell_dir={shell_dir or 'none'}, fonts_dir={fonts_dir or 'none'}", flush=True)
 
-          def run_job(operation, extra, tag):
+          library_id = None
+
+          def run_job(operation, extra, tag, stream=False):
               task_id = f"ci-{tag}-{uuid.uuid4().hex[:8]}"
               payload = {
                   "schema": schema_val,
@@ -309,6 +307,8 @@ jobs:
                   "resources": str(res_dir),
                   "developerDir": dev_dir,
               }
+              if library_id:
+                  payload["libraryId"] = library_id
               if fonts_dir:
                   payload["fontsDir"] = fonts_dir
               if shell_dir:
@@ -320,89 +320,131 @@ jobs:
               env = os.environ.copy()
               env["PYTHONPATH"] = str(engine_dir)
               env["PYTHONUTF8"] = "1"
+              env["S2A_BANNER_FETCH"] = "0"
               if runtime_dir:
                   bin_dir = str(Path(runtime_dir) / "bin")
                   if os.path.isdir(bin_dir):
                       env["PATH"] = bin_dir + ":" + env.get("PATH", "")
 
-              print(f"\n=== Running S2Arm job [{tag}] (operation={operation}, taskId={task_id}) ===")
-              proc = subprocess.run(
-                  [sys.executable, str(jobs_main), "run", "--request", str(req_path)],
-                  env=env,
-                  text=True,
-                  capture_output=True,
-              )
-              print(f"[{tag}] rc={proc.returncode}")
-              if proc.stdout:
-                  print(proc.stdout[-4000:])
-              if proc.stderr:
-                  print(proc.stderr[-4000:], file=sys.stderr)
-              if proc.returncode != 0:
-                  # Also print the latest job record/log from privateRoot for exact diagnosis
-                  for jf in sorted(data_dir.rglob(f"*{task_id}*"))[:4]:
-                      if jf.is_file():
-                          print(f"--- {jf.name} ---")
-                          print(jf.read_text(encoding="utf-8", errors="ignore")[-2500:])
-              return proc.returncode
+              print(f"\n=== Running S2Arm job [{tag}] (operation={operation}, taskId={task_id}) ===", flush=True)
+              last_result = {}
+              if stream:
+                  proc = subprocess.Popen(
+                      [sys.executable, str(jobs_main), "run", "--request", str(req_path)],
+                      env=env,
+                      text=True,
+                      stdout=subprocess.PIPE,
+                      stderr=subprocess.STDOUT,
+                  )
+                  last_stage = None
+                  for line in proc.stdout:
+                      s = line.strip()
+                      if not s:
+                          continue
+                      if s.startswith("{") and s.endswith("}"):
+                          try:
+                              ev = json.loads(s)
+                              if ev.get("type") == "result":
+                                  last_result = ev
+                                  print(s[:1200], flush=True)
+                              elif ev.get("stage") != last_stage or ev.get("type") in ("stage", "error"):
+                                  last_stage = ev.get("stage")
+                                  pct = ev.get("overall")
+                                  pct_s = f"{pct*100:.1f}%" if isinstance(pct, (int, float)) else ""
+                                  print(f"  [{tag}] {ev.get('stage')} {pct_s} {ev.get('message','')}", flush=True)
+                          except Exception:
+                              print(s[:400], flush=True)
+                      else:
+                          print(s[:400], flush=True)
+                  rc = proc.wait()
+              else:
+                  proc = subprocess.run(
+                      [sys.executable, str(jobs_main), "run", "--request", str(req_path)],
+                      env=env,
+                      text=True,
+                      capture_output=True,
+                  )
+                  rc = proc.returncode
+                  for s in (proc.stdout or "").splitlines():
+                      if s.strip().startswith("{"):
+                          try:
+                              ev = json.loads(s)
+                              if ev.get("type") == "result":
+                                  last_result = ev
+                          except Exception:
+                              pass
+                  if proc.stdout:
+                      print(proc.stdout[-3000:], flush=True)
+                  if proc.stderr:
+                      print(proc.stderr[-3000:], file=sys.stderr, flush=True)
 
-          # Step 1: Setup library
-          rc = run_job("setup", {"path": str(lib_dir)}, "setup")
+              print(f"[{tag}] rc={rc}, state={last_result.get('state')}", flush=True)
+              if rc != 0:
+                  for jf in sorted(data_dir.rglob(f"*{task_id}*"))[:3]:
+                      if jf.is_file() and jf.suffix in (".log", ".json"):
+                          print(f"--- {jf.name} ---", flush=True)
+                          print(jf.read_text(encoding="utf-8", errors="ignore")[-2500:], flush=True)
+              return rc, last_result
+
+          # Step 1: Setup library and capture libraryId
+          rc, res = run_job("setup", {"path": str(lib_dir)}, "setup")
           if rc != 0:
-              print("::warning::setup trả mã lỗi, tiếp tục thử bước keys & import...")
+              print("::error::Bước setup thất bại!")
+              sys.exit(rc)
+          library_id = (res.get("result") or {}).get("libraryId")
+          print(f"Captured libraryId: {library_id}", flush=True)
+          if not library_id:
+              print("::error::Không lấy được libraryId từ kết quả setup!")
+              sys.exit(1)
 
           # Step 2: Import prod.keys
-          rc = run_job("keys", {"path": str(prod_keys), "paths": [str(prod_keys)]}, "keys")
+          rc, _ = run_job("keys", {"path": str(prod_keys), "paths": [str(prod_keys)]}, "keys")
           if rc != 0:
               print("::error::Bước keys thất bại!")
               sys.exit(rc)
 
           # Step 3: Import game files (partialResults=True để 1 DLC hỏng không hủy cả game)
-          rc = run_job("import", {
+          rc, imp_res = run_job("import", {
               "paths": [str(p) for p in game_files],
               "partialResults": True,
-          }, "import")
+          }, "import", stream=True)
           if rc != 0:
               print("::error::Bước import thất bại!")
               sys.exit(rc)
 
-          # Discover imported gameId (Title ID) from library/data JSONs
+          # Discover imported gameId (Title ID) from import result or catalog
           tid = None
-          for cat in list(lib_dir.rglob("*.json")) + list(data_dir.rglob("*.json")):
-              try:
-                  txt = cat.read_text(encoding="utf-8", errors="ignore")
-                  m = re.search(r'"(0100[0-9A-Fa-f]{12}|0400[0-9A-Fa-f]{12})"', txt)
-                  if m:
-                      tid = m.group(1).upper()
-                      print(f"Detected gameId from {cat}: {tid}")
-                      break
-              except Exception:
-                  pass
+          for blob in [json.dumps(imp_res)] + [
+              p.read_text(encoding="utf-8", errors="ignore")
+              for p in (list(lib_dir.rglob("*.json")) + list(data_dir.rglob("*.json")))
+          ]:
+              m = re.search(r'"(0100[0-9A-Fa-f]{12}|0400[0-9A-Fa-f]{12})"', blob)
+              if m:
+                  tid = m.group(1).upper()
+                  print(f"Detected gameId: {tid}", flush=True)
+                  break
 
           if not tid:
               print("::error::Không tìm thấy gameId nào trong thư viện sau khi import!")
               sys.exit(1)
 
-          # Step 4: Build iOS package via `ipa` operation (and inspect ipa.py/export_plan.py if needed)
+          # Step 4: Build iOS package via `ipa` operation
           ipa_extra = {
               "gameId": tid,
               "platform": "ios",
               "installAfter": False,
               "productRoot": str(export_dir),
+              "target": "standalone" if export_mode == "standalone" else "universal",
           }
-          if export_mode == "standalone":
-              ipa_extra["target"] = "standalone"
-          else:
-              ipa_extra["target"] = "universal"
-
-          rc = run_job("ipa", ipa_extra, "ipa")
+          rc, _ = run_job("ipa", ipa_extra, "ipa", stream=True)
           if rc != 0:
-              print("=== Inspecting ipa.py & export_plan.py signatures ===")
+              print("=== Inspecting ipa.py & export_plan.py signatures ===", flush=True)
               for fn in ("ipa.py", "export_plan.py"):
                   fp = jobs_dir / fn
                   if fp.is_file():
                       for ln in fp.read_text(encoding="utf-8", errors="ignore").splitlines():
                           if any(k in ln for k in ("def ", "target", "platform", "productRoot", "packDir", "plan", "standalone", "universal")):
-                              print(f"  [{fn}] {ln[:160]}")
+                              print(f"  [{fn}] {ln[:160]}", flush=True)
               sys.exit(rc)
 
           # Collect outputs (.s2arm, .img, .ipa)
@@ -415,10 +457,9 @@ jobs:
                       if not dst.exists():
                           shutil.copy2(f, dst)
                           found += 1
-                          print(f"Collected output: {f} -> {dst} ({f.stat().st_size / (1024*1024):.1f} MB)")
+                          print(f"Collected output: {f} -> {dst} ({f.stat().st_size / (1024*1024):.1f} MB)", flush=True)
           if found == 0:
               print("::error::Build xong nhưng chưa thấy file .s2arm / .img / .ipa trong export_dir/lib_dir!")
-              print("=== Files in export_dir & lib_dir ===")
               for sr in (export_dir, lib_dir):
                   for f in sorted(sr.rglob("*"))[:80]:
                       print(" ", f)
