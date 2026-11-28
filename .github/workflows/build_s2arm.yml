@@ -1,0 +1,410 @@
+name: S2Arm iOS Port Builder (GitHub Actions)
+
+on:
+  workflow_dispatch:
+    inputs:
+      export_mode:
+        description: "Chế độ xuất (universal = .s2arm + .img + S2Arm.ipa, standalone = IPA lẻ)"
+        type: choice
+        options:
+          - universal
+          - standalone
+        default: universal
+      s2arm_version:
+        description: "Phiên bản S2Arm (để 'latest' hoặc nhập tag cụ thể, ví dụ v0.6.10)"
+        required: false
+        default: "latest"
+      use_update:
+        description: "Tải thêm Update từ secret UPDATE_URL"
+        type: boolean
+        default: true
+      use_dlc:
+        description: "Tải thêm DLC từ secret DLC_URL"
+        type: boolean
+        default: false
+      keep_ipa_shell:
+        description: "Đính kèm S2Arm.ipa chính chủ lên Gofile (khi chọn universal)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 360
+
+    steps:
+      - name: Free Up macOS Runner Disk Space
+        run: |
+          echo "=== Disk space before cleanup ==="
+          df -h /
+          ACTIVE_XCODE="$(xcode-select -p 2>/dev/null | sed -E 's|^(/Applications/[^/]+\.app).*|\1|' || true)"
+          echo "Active Xcode: ${ACTIVE_XCODE:-unknown}"
+          for app in /Applications/Xcode*.app; do
+            if [ -d "$app" ] && [ "$app" != "$ACTIVE_XCODE" ]; then
+              sudo rm -rf "$app" 2>/dev/null || true
+            fi
+          done
+          xcrun simctl delete unavailable 2>/dev/null || true
+          xcrun simctl runtime delete all 2>/dev/null || true
+          sudo rm -rf /Library/Developer/CoreSimulator/Volumes/* /Library/Developer/CoreSimulator/Images/* 2>/dev/null || true
+          sudo rm -rf /Users/runner/Library/Android /usr/local/lib/android /Library/Java/JavaVirtualMachines 2>/dev/null || true
+          sudo rm -rf /Users/runner/.rustup /Users/runner/.cargo /Users/runner/.gradle /Users/runner/.m2 /Users/runner/.npm 2>/dev/null || true
+          rm -rf ~/Library/Caches/* ~/Library/Developer/Xcode/DerivedData /tmp/*.dmg 2>/dev/null || true
+          echo "=== Disk space after cleanup ==="
+          df -h /
+
+      - name: Install Tools & Verify Metal Toolchain
+        run: |
+          set -euo pipefail
+          HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install jq p7zip unar
+          brew cleanup --prune=all || true
+          if ! xcrun -sdk macosx metal --version >/dev/null 2>&1; then
+            xcodebuild -downloadComponent MetalToolchain || true
+            sleep 3
+          fi
+          if ! xcrun -sdk macosx metal --version >/dev/null 2>&1; then
+            DMG="$(find /System/Library/AssetsV2/com_apple_MobileAsset_MetalToolchain -name "*.dmg" 2>/dev/null | head -n 1 || true)"
+            if [ -n "$DMG" ]; then
+              mkdir -p /tmp/metal_mnt
+              hdiutil attach -nobrowse -readonly "$DMG" -mountpoint /tmp/metal_mnt
+              TC="$(find /tmp/metal_mnt -maxdepth 3 -name "Metal.xctoolchain" -type d | head -n 1 || true)"
+              if [ -n "$TC" ]; then
+                sudo mkdir -p /Library/Developer/Toolchains
+                sudo rm -rf /Library/Developer/Toolchains/Metal.xctoolchain
+                sudo cp -R "$TC" /Library/Developer/Toolchains/Metal.xctoolchain
+              fi
+              hdiutil detach /tmp/metal_mnt || true
+            fi
+            sudo xcodebuild -runFirstLaunch || true
+          fi
+          xcrun -sdk macosx metal --version || true
+
+      - name: Download & Extract Official S2Arm Release
+        env:
+          S2ARM_VERSION: ${{ inputs.s2arm_version }}
+          EXPORT_MODE: ${{ inputs.export_mode }}
+          KEEP_IPA_SHELL: ${{ inputs.keep_ipa_shell }}
+        run: |
+          set -euo pipefail
+          mkdir -p out_s2arm
+          if [ -z "$S2ARM_VERSION" ] || [ "$S2ARM_VERSION" = "latest" ]; then
+            API_URL="https://api.github.com/repos/jhaizhou-ops/S2Arm/releases/latest"
+          else
+            API_URL="https://api.github.com/repos/jhaizhou-ops/S2Arm/releases/tags/${S2ARM_VERSION}"
+          fi
+          echo "Fetching release info from: $API_URL"
+          REL_JSON="$(curl -fsSL -H "Accept: application/vnd.github+json" "$API_URL")"
+          TAG_NAME="$(echo "$REL_JSON" | jq -r '.tag_name')"
+          DMG_URL="$(echo "$REL_JSON" | jq -r '.assets[] | select(.name | test("mac.*arm64.*\\.dmg$"; "i")) | .browser_download_url' | head -n 1)"
+          IPA_URL="$(echo "$REL_JSON" | jq -r '.assets[] | select(.name == "S2Arm.ipa") | .browser_download_url' | head -n 1)"
+          echo "Release tag: $TAG_NAME"
+          echo "DMG URL: $DMG_URL"
+          echo "IPA URL: ${IPA_URL:-none}"
+          test -n "$DMG_URL"
+
+          curl -fSL --retry 3 -o S2Arm-mac-arm64.dmg "$DMG_URL"
+          if [ "$EXPORT_MODE" = "universal" ] && [ "$KEEP_IPA_SHELL" = "true" ] && [ -n "${IPA_URL:-}" ]; then
+            curl -fSL --retry 3 -o "out_s2arm/S2Arm_${TAG_NAME}.ipa" "$IPA_URL"
+          fi
+
+          mkdir -p /tmp/s2arm_mnt
+          hdiutil attach -nobrowse -readonly S2Arm-mac-arm64.dmg -mountpoint /tmp/s2arm_mnt
+          APP_SRC="$(find /tmp/s2arm_mnt -maxdepth 2 -name "*.app" -type d | head -n 1)"
+          test -n "$APP_SRC"
+          cp -R "$APP_SRC" "$PWD/S2Arm.app"
+          hdiutil detach /tmp/s2arm_mnt || true
+          rm -f S2Arm-mac-arm64.dmg
+          xattr -dr com.apple.quarantine "$PWD/S2Arm.app" 2>/dev/null || true
+
+          echo "=== S2Arm.app Resources layout ==="
+          ls -la "$PWD/S2Arm.app/Contents/Resources" || true
+          find "$PWD/S2Arm.app/Contents" -maxdepth 4 \( -name "main.py" -o -name "s2armctl" -o -name "python3" \) 2>/dev/null || true
+
+      - name: Download Game, Update, DLC & Keys
+        env:
+          GAME_URL: ${{ secrets.GAME_URL }}
+          UPDATE_URL: ${{ secrets.UPDATE_URL }}
+          DLC_URL: ${{ secrets.DLC_URL }}
+          KEYS_URL: ${{ secrets.KEYS_URL }}
+          USE_UPDATE: ${{ inputs.use_update }}
+          USE_DLC: ${{ inputs.use_dlc }}
+        run: |
+          set -euo pipefail
+          python3 -m venv .venv
+          source .venv/bin/activate
+          pip install --no-cache-dir --upgrade pip
+          pip install --no-cache-dir gdown requests
+
+          test -n "$GAME_URL"
+          test -n "$KEYS_URL"
+          if [ "$USE_UPDATE" = "true" ]; then test -n "$UPDATE_URL"; fi
+          if [ "$USE_DLC" = "true" ]; then test -n "$DLC_URL"; fi
+
+          mkdir -p game_files keys_dir
+          curl -fsSL https://raw.githubusercontent.com/ltsdw/gofile-downloader/main/gofile-downloader.py -o gofile-downloader.py
+
+          download_any() {
+            local url="$1"
+            local out_dir="$2"
+            local flatten="${3:-true}"
+            if [[ "$url" == *"gofile.io"* ]]; then
+              GF_DOWNLOAD_DIR="$out_dir" python3 gofile-downloader.py "$url"
+            elif [[ "$url" == *"drive.google.com"* ]] || [[ "$url" == *"drive.usercontent.google.com"* ]]; then
+              if [[ "$url" == *"/folders/"* ]]; then
+                (cd "$out_dir" && gdown --folder "$url")
+              else
+                local fid
+                fid="$(echo "$url" | sed -nE 's/.*\/d\/([^\/?]+).*/\1/p; s/.*[?&]id=([^&]+).*/\1/p' | head -n 1)"
+                if [ -n "$fid" ]; then
+                  (cd "$out_dir" && gdown "https://drive.google.com/uc?id=${fid}")
+                else
+                  (cd "$out_dir" && gdown "$url")
+                fi
+              fi
+            else
+              (cd "$out_dir" && curl -fSL -O -J "$url")
+            fi
+            if [ "$flatten" = "true" ]; then
+              find "$out_dir" -mindepth 2 -type f -exec mv -f {} "$out_dir"/ \;
+              find "$out_dir" -mindepth 1 -type d -empty -delete
+            fi
+          }
+
+          extract_archive() {
+            local arc="$1"
+            local dst="$2"
+            local lower
+            lower="$(echo "$arc" | tr '[:upper:]' '[:lower:]')"
+            if [[ "$lower" == *.rar ]] && command -v unar >/dev/null 2>&1; then
+              unar -f -q -o "$dst" "$arc"
+            else
+              7z x -y "$arc" -o"$dst" >/dev/null || unar -f -q -o "$dst" "$arc"
+            fi
+            rm -f "$arc"
+          }
+
+          download_any "$KEYS_URL" "keys_dir" "true"
+          download_any "$GAME_URL" "game_files" "true"
+          if [ "$USE_UPDATE" = "true" ] && [ -n "$UPDATE_URL" ]; then
+            download_any "$UPDATE_URL" "game_files" "true"
+          fi
+
+          while IFS= read -r -d '' arc; do
+            extract_archive "$arc" "game_files"
+          done < <(find game_files -maxdepth 2 -type f \( -iname "*.zip" -o -iname "*.rar" -o -iname "*.7z" \) -print0)
+          find game_files -mindepth 2 -type f -exec mv -f {} game_files/ \;
+          find game_files -mindepth 1 -type d -empty -delete
+
+          if [ "$USE_DLC" = "true" ] && [ -n "$DLC_URL" ]; then
+            mkdir -p dlc_raw
+            download_any "$DLC_URL" "dlc_raw" "false"
+            while IFS= read -r -d '' arc; do
+              extract_archive "$arc" "dlc_raw"
+            done < <(find dlc_raw -maxdepth 3 -type f \( -iname "*.zip" -o -iname "*.rar" -o -iname "*.7z" \) -print0)
+            find dlc_raw -type f \( -iname "*.nsp" -o -iname "*.xci" -o -iname "*.nsz" -o -iname "*.xcz" \) -exec mv -f {} game_files/ \;
+            rm -rf dlc_raw
+          fi
+
+          echo "=== Downloaded keys_dir ==="
+          ls -lh keys_dir
+          echo "=== Downloaded game_files ==="
+          ls -lh game_files
+
+          GAME_COUNT="$(find game_files -maxdepth 1 -type f \( -iname "*.nsp" -o -iname "*.xci" -o -iname "*.nsz" -o -iname "*.xcz" \) | wc -l | tr -d ' ')"
+          if [ "$GAME_COUNT" -eq 0 ]; then
+            echo "::error::Không tìm thấy file game (.nsp/.xci/.nsz/.xcz) hợp lệ nào trong game_files!"
+            exit 1
+          fi
+
+      - name: Run S2Arm Headless Pack & Export
+        env:
+          EXPORT_MODE: ${{ inputs.export_mode }}
+        run: |
+          set -euo pipefail
+          export ROOT="$PWD"
+          PROD_KEYS="$(find "$ROOT/keys_dir" -type f -iname "*prod.keys*" | head -n 1 || true)"
+          if [ -z "$PROD_KEYS" ]; then
+            PROD_KEYS="$(find "$ROOT/keys_dir" -type f -iname "*.keys" | head -n 1 || true)"
+          fi
+          test -n "$PROD_KEYS"
+          export PROD_KEYS
+
+          S2A_PY="$(find "$ROOT/S2Arm.app/Contents" -type f -name "python3" -perm +111 2>/dev/null | head -n 1 || true)"
+          if [ -z "$S2A_PY" ]; then S2A_PY="$(command -v python3)"; fi
+          JOBS_MAIN="$(find "$ROOT/S2Arm.app/Contents" -type f -path "*/pack/jobs/main.py" 2>/dev/null | head -n 1 || true)"
+          test -n "$JOBS_MAIN"
+          ENGINE_DIR="$(dirname "$(dirname "$(dirname "$JOBS_MAIN")")")"
+
+          echo "Bundled Python: $S2A_PY"
+          echo "Engine dir: $ENGINE_DIR"
+          echo "Jobs main: $JOBS_MAIN"
+
+          mkdir -p "$ROOT/s2arm_lib" "$ROOT/s2arm_data" "$ROOT/s2arm_export"
+          export S2A_PY ENGINE_DIR JOBS_MAIN
+
+          "$S2A_PY" - <<'PY'
+          import inspect, json, os, shutil, subprocess, sys
+          from pathlib import Path
+
+          root = Path(os.environ["ROOT"])
+          engine_dir = Path(os.environ["ENGINE_DIR"])
+          jobs_main = Path(os.environ["JOBS_MAIN"])
+          export_mode = os.environ["EXPORT_MODE"]
+          prod_keys = Path(os.environ["PROD_KEYS"])
+          lib_dir = root / "s2arm_lib"
+          data_dir = root / "s2arm_data"
+          export_dir = root / "s2arm_export"
+          game_files = sorted(
+              p for p in (root / "game_files").iterdir()
+              if p.is_file() and p.suffix.lower() in (".nsp", ".xci", ".nsz", ".xcz")
+          )
+
+          sys.path.insert(0, str(engine_dir))
+          print("=== Inspecting pack/jobs/main.py ===")
+          help_proc = subprocess.run([sys.executable, str(jobs_main), "--help"], capture_output=True, text=True)
+          print("STDOUT:", help_proc.stdout[:2000])
+          print("STDERR:", help_proc.stderr[:2000])
+
+          src_text = jobs_main.read_text(encoding="utf-8", errors="ignore")
+          for ln in src_text.splitlines():
+              if any(k in ln for k in ("def ", "op ==", "op in", "\"import\"", "\"export\"", "\"ipa\"", "\"keys\"", "argparse", "add_argument")):
+                  print("  [main.py]", ln[:160])
+
+          # Also inspect available job modules under pack/jobs/
+          jobs_dir = jobs_main.parent
+          print("=== pack/jobs/ modules ===", sorted(p.name for p in jobs_dir.glob("*.py")))
+
+          # Copy prod.keys into standard S2Arm locations (data_dir and lib_dir)
+          for dst_parent in (data_dir / "keys", lib_dir / "keys", data_dir, lib_dir):
+              dst_parent.mkdir(parents=True, exist_ok=True)
+              shutil.copy2(prod_keys, dst_parent / "prod.keys")
+
+          # Try invoking pack.jobs.main via JSON request protocol (import -> export/ipa)
+          def run_job(payload, tag):
+              req_path = root / f"req_{tag}.json"
+              req_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+              env = os.environ.copy()
+              env["PYTHONPATH"] = str(engine_dir)
+              env["S2ARM_DATA_DIR"] = str(data_dir)
+              env["S2ARM_LIBRARY_DIR"] = str(lib_dir)
+              print(f"\n=== Running S2Arm job [{tag}] ===")
+              print(json.dumps(payload, ensure_ascii=False))
+              proc = subprocess.run(
+                  [sys.executable, str(jobs_main), str(req_path)],
+                  env=env,
+                  text=True,
+                  capture_output=True,
+              )
+              print(f"[{tag}] rc={proc.returncode}")
+              if proc.stdout:
+                  print(proc.stdout[-4000:])
+              if proc.stderr:
+                  print(proc.stderr[-4000:], file=sys.stderr)
+              return proc.returncode
+
+          base_req = {
+              "library": str(lib_dir),
+              "dataDir": str(data_dir),
+              "data_dir": str(data_dir),
+              "keysPath": str(prod_keys),
+              "keys": str(prod_keys),
+          }
+
+          # Step A: Import game files + keys
+          imp_req = dict(base_req, op="import", paths=[str(p) for p in game_files], files=[str(p) for p in game_files])
+          rc = run_job(imp_req, "import")
+          if rc != 0:
+              print("::error::Bước import qua pack/jobs/main.py chưa khớp schema phiên bản S2Arm này. Xem phần [main.py] ở log trên để chỉnh đúng tên tham số!")
+              sys.exit(rc)
+
+          # Discover imported title ID from catalog.json if present
+          tid = None
+          for cat in list(lib_dir.rglob("catalog*.json")) + list(data_dir.rglob("catalog*.json")):
+              try:
+                  obj = json.loads(cat.read_text(encoding="utf-8", errors="ignore"))
+                  txt = json.dumps(obj)
+                  import re
+                  m = re.search(r'"(0100[0-9A-Fa-f]{12}|0400[0-9A-Fa-f]{12})"', txt)
+                  if m:
+                      tid = m.group(1).upper()
+                      print(f"Detected imported Title ID from {cat}: {tid}")
+                      break
+              except Exception:
+                  pass
+
+          # Step B: Export universal (.s2arm + .img) or standalone (.ipa)
+          exp_req = dict(
+              base_req,
+              op="export" if export_mode == "universal" else "ipa",
+              titleId=tid,
+              title_id=tid,
+              mode=export_mode,
+              standalone=(export_mode == "standalone"),
+              selfSign=True,
+              self_sign=True,
+              outputDir=str(export_dir),
+              outDir=str(export_dir),
+              dest=str(export_dir),
+          )
+          rc = run_job(exp_req, "export")
+          if rc != 0:
+              print("::error::Bước export qua pack/jobs/main.py chưa khớp schema phiên bản S2Arm này. Xem phần [main.py] ở log trên để chỉnh đúng tên tham số!")
+              sys.exit(rc)
+
+          # Collect output artifacts (.s2arm, .img, .ipa)
+          out_dir = root / "out_s2arm"
+          found = 0
+          for search_root in (export_dir, lib_dir):
+              for f in search_root.rglob("*"):
+                  if f.is_file() and f.suffix.lower() in (".s2arm", ".img", ".ipa"):
+                      dst = out_dir / f.name
+                      if not dst.exists():
+                          shutil.copy2(f, dst)
+                          found += 1
+                          print(f"Collected output: {f} -> {dst} ({f.stat().st_size / (1024*1024):.1f} MB)")
+          if found == 0:
+              print("::error::Không thấy file .s2arm / .img / .ipa nào được tạo ra sau khi export!")
+              sys.exit(1)
+          PY
+
+      - name: Upload Outputs to Gofile
+        env:
+          GOFILE_TOKEN: ${{ secrets.GOFILE_TOKEN }}
+          EXPORT_MODE: ${{ inputs.export_mode }}
+        run: |
+          set -euo pipefail
+          export ROOT="$PWD"
+          rm -rf "$ROOT/game_files" "$ROOT/s2arm_lib" "$ROOT/s2arm_data" "$ROOT/s2arm_export" "$ROOT/S2Arm.app"
+
+          gf_upload() {
+            local file="$1"
+            local endpoint="$2"
+            if [ -n "${GOFILE_TOKEN:-}" ]; then
+              curl -s --retry 3 --retry-delay 5 --max-time 5400 -H "Authorization: Bearer ${GOFILE_TOKEN}" -F "file=@${file}" "$endpoint" || true
+            else
+              curl -s --retry 3 --retry-delay 5 --max-time 5400 -F "file=@${file}" "$endpoint" || true
+            fi
+          }
+
+          SERVERS="$(curl -s --retry 3 https://api.gofile.io/servers | jq -r '.data.servers[].name' | head -n 3 || true)"
+          echo "## S2Arm Download Links ($EXPORT_MODE)" >> "$GITHUB_STEP_SUMMARY"
+          for f in "$ROOT/out_s2arm"/*; do
+            if [ -f "$f" ]; then
+              LINK=""
+              RESP="$(gf_upload "$f" "https://upload.gofile.io/uploadfile")"
+              LINK="$(echo "$RESP" | jq -r '.data.downloadPage // empty' 2>/dev/null || true)"
+              if [ -z "$LINK" ]; then
+                for srv in $SERVERS; do
+                  RESP="$(gf_upload "$f" "https://${srv}.gofile.io/contents/uploadfile")"
+                  CAND="$(echo "$RESP" | jq -r '.data.downloadPage // empty' 2>/dev/null || true)"
+                  if [ -n "$CAND" ]; then LINK="$CAND"; break; fi
+                done
+              fi
+              FSIZE="$(ls -lh "$f" | awk '{print $5}')"
+              echo "- **$(basename "$f")** (${FSIZE}): ${LINK:-upload_failed}" >> "$GITHUB_STEP_SUMMARY"
+              echo "Uploaded $(basename "$f") (${FSIZE}) -> ${LINK:-upload_failed}"
+            fi
+          done
