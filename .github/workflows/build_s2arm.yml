@@ -90,6 +90,7 @@ jobs:
 
       - name: Download & Extract Official S2Arm Release
         env:
+          GH_TOKEN: ${{ github.token }}
           S2ARM_VERSION: ${{ inputs.s2arm_version }}
           EXPORT_MODE: ${{ inputs.export_mode }}
           KEEP_IPA_SHELL: ${{ inputs.keep_ipa_shell }}
@@ -98,14 +99,26 @@ jobs:
           mkdir -p out_s2arm
           if [ -z "$S2ARM_VERSION" ] || [ "$S2ARM_VERSION" = "latest" ]; then
             API_URL="https://api.github.com/repos/jhaizhou-ops/S2Arm/releases/latest"
+            FALLBACK_DMG="https://github.com/jhaizhou-ops/S2Arm/releases/latest/download/S2Arm-mac-arm64.dmg"
+            FALLBACK_IPA="https://github.com/jhaizhou-ops/S2Arm/releases/latest/download/S2Arm.ipa"
+            TAG_NAME="latest"
           else
             API_URL="https://api.github.com/repos/jhaizhou-ops/S2Arm/releases/tags/${S2ARM_VERSION}"
+            FALLBACK_DMG="https://github.com/jhaizhou-ops/S2Arm/releases/download/${S2ARM_VERSION}/S2Arm-mac-arm64.dmg"
+            FALLBACK_IPA="https://github.com/jhaizhou-ops/S2Arm/releases/download/${S2ARM_VERSION}/S2Arm.ipa"
+            TAG_NAME="$S2ARM_VERSION"
           fi
           echo "Fetching release info from: $API_URL"
-          REL_JSON="$(curl -fsSL -H "Accept: application/vnd.github+json" "$API_URL")"
-          TAG_NAME="$(echo "$REL_JSON" | jq -r '.tag_name')"
-          DMG_URL="$(echo "$REL_JSON" | jq -r '.assets[] | select(.name | test("mac.*arm64.*\\.dmg$"; "i")) | .browser_download_url' | head -n 1)"
-          IPA_URL="$(echo "$REL_JSON" | jq -r '.assets[] | select(.name == "S2Arm.ipa") | .browser_download_url' | head -n 1)"
+          REL_JSON="$(curl -fsSL -H "Accept: application/vnd.github+json" -H "Authorization: Bearer ${GH_TOKEN}" "$API_URL" 2>/dev/null || true)"
+          if [ -n "$REL_JSON" ] && echo "$REL_JSON" | jq -e '.assets' >/dev/null 2>&1; then
+            TAG_NAME="$(echo "$REL_JSON" | jq -r '.tag_name')"
+            DMG_URL="$(echo "$REL_JSON" | jq -r '.assets[] | select(.name | test("mac.*arm64.*\\.dmg$"; "i")) | .browser_download_url' | head -n 1)"
+            IPA_URL="$(echo "$REL_JSON" | jq -r '.assets[] | select(.name == "S2Arm.ipa") | .browser_download_url' | head -n 1)"
+          else
+            echo "GitHub API unavailable/rate-limited -> using direct release download URLs"
+            DMG_URL="$FALLBACK_DMG"
+            IPA_URL="$FALLBACK_IPA"
+          fi
           echo "Release tag: $TAG_NAME"
           echo "DMG URL: $DMG_URL"
           echo "IPA URL: ${IPA_URL:-none}"
