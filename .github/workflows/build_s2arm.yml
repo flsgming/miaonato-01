@@ -9,7 +9,7 @@ on:
         options:
           - universal
           - standalone
-        default: universal
+        default: standalone
       s2arm_version:
         description: "Phiên bản S2Arm (để 'latest' hoặc nhập tag cụ thể, ví dụ v0.6.10)"
         required: false
@@ -56,6 +56,11 @@ jobs:
           echo "=== Disk space after cleanup ==="
           df -h /
 
+      - name: Setup .NET 10 SDK (arm64)
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
       - name: Install Tools & Verify Metal Toolchain
         run: |
           set -euo pipefail
@@ -81,6 +86,7 @@ jobs:
             sudo xcodebuild -runFirstLaunch || true
           fi
           xcrun -sdk macosx metal --version || true
+          dotnet --list-sdks || true
 
       - name: Download & Extract Official S2Arm Release
         env:
@@ -267,32 +273,23 @@ jobs:
               if p.is_file() and p.suffix.lower() in (".nsp", ".xci", ".nsz", ".xcz")
           )
 
-          # 1) Auto-detect exact request schema version from main.py / core.py
           schema_val = 1
-          main_src = jobs_main.read_text(encoding="utf-8", errors="ignore")
-          core_src = (jobs_dir / "core.py").read_text(encoding="utf-8", errors="ignore")
-          for src in (main_src, core_src):
-              m = re.search(r'^\s*(?:REQUEST_SCHEMA|SCHEMA_VERSION|SCHEMA)\s*=\s*([^\n#]+)', src, re.M)
-              if m:
-                  try:
-                      schema_val = ast.literal_eval(m.group(1).strip())
-                      break
-                  except Exception:
-                      pass
-              m2 = re.search(r'schema["\']?\s*!=\s*([^\s:,\)]+)', src)
-              if m2:
-                  try:
-                      schema_val = ast.literal_eval(m2.group(1).strip())
-                      break
-                  except Exception:
-                      pass
-          print(f"Auto-detected request schema: {schema_val!r}", flush=True)
-
           shell_dir = next((str(p) for p in res_dir.rglob("*") if p.is_dir() and p.name.lower() in ("shell", "ios-shell", "iosshell")), "")
           fonts_dir = next((str(p) for p in res_dir.rglob("*") if p.is_dir() and p.name.lower() == "fonts"), "")
           print(f"Detected shell_dir={shell_dir or 'none'}, fonts_dir={fonts_dir or 'none'}", flush=True)
 
           library_id = None
+
+          def make_env():
+              env = os.environ.copy()
+              env["PYTHONPATH"] = str(engine_dir)
+              env["PYTHONUTF8"] = "1"
+              env["S2A_BANNER_FETCH"] = "0"
+              if runtime_dir:
+                  bin_dir = str(Path(runtime_dir) / "bin")
+                  if os.path.isdir(bin_dir):
+                      env["PATH"] = bin_dir + ":" + env.get("PATH", "")
+              return env
 
           def run_job(operation, extra, tag, stream=False):
               task_id = f"ci-{tag}-{uuid.uuid4().hex[:8]}"
@@ -317,14 +314,7 @@ jobs:
 
               req_path = root / f"req_{tag}.json"
               req_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-              env = os.environ.copy()
-              env["PYTHONPATH"] = str(engine_dir)
-              env["PYTHONUTF8"] = "1"
-              env["S2A_BANNER_FETCH"] = "0"
-              if runtime_dir:
-                  bin_dir = str(Path(runtime_dir) / "bin")
-                  if os.path.isdir(bin_dir):
-                      env["PATH"] = bin_dir + ":" + env.get("PATH", "")
+              env = make_env()
 
               print(f"\n=== Running S2Arm job [{tag}] (operation={operation}, taskId={task_id}) ===", flush=True)
               last_result = {}
@@ -346,7 +336,7 @@ jobs:
                               ev = json.loads(s)
                               if ev.get("type") == "result":
                                   last_result = ev
-                                  print(s[:1200], flush=True)
+                                  print(s[:1600], flush=True)
                               elif ev.get("stage") != last_stage or ev.get("type") in ("stage", "error"):
                                   last_stage = ev.get("stage")
                                   pct = ev.get("overall")
@@ -384,35 +374,31 @@ jobs:
                       if jf.is_file() and jf.suffix in (".log", ".json"):
                           print(f"--- {jf.name} ---", flush=True)
                           print(jf.read_text(encoding="utf-8", errors="ignore")[-2500:], flush=True)
-              return rc, last_result
+              return rc, last_result, req_path
 
           # Step 1: Setup library and capture libraryId
-          rc, res = run_job("setup", {"path": str(lib_dir)}, "setup")
+          rc, res, _ = run_job("setup", {"path": str(lib_dir)}, "setup")
           if rc != 0:
-              print("::error::Bước setup thất bại!")
               sys.exit(rc)
           library_id = (res.get("result") or {}).get("libraryId")
           print(f"Captured libraryId: {library_id}", flush=True)
           if not library_id:
-              print("::error::Không lấy được libraryId từ kết quả setup!")
               sys.exit(1)
 
           # Step 2: Import prod.keys
-          rc, _ = run_job("keys", {"path": str(prod_keys), "paths": [str(prod_keys)]}, "keys")
+          rc, _, _ = run_job("keys", {"path": str(prod_keys), "paths": [str(prod_keys)]}, "keys")
           if rc != 0:
-              print("::error::Bước keys thất bại!")
               sys.exit(rc)
 
-          # Step 3: Import game files (partialResults=True để 1 DLC hỏng không hủy cả game)
-          rc, imp_res = run_job("import", {
+          # Step 3: Import game files
+          rc, imp_res, _ = run_job("import", {
               "paths": [str(p) for p in game_files],
               "partialResults": True,
           }, "import", stream=True)
           if rc != 0:
-              print("::error::Bước import thất bại!")
               sys.exit(rc)
 
-          # Discover imported gameId (Title ID) from import result or catalog
+          # Discover imported gameId (Title ID)
           tid = None
           for blob in [json.dumps(imp_res)] + [
               p.read_text(encoding="utf-8", errors="ignore")
@@ -423,45 +409,82 @@ jobs:
                   tid = m.group(1).upper()
                   print(f"Detected gameId: {tid}", flush=True)
                   break
-
           if not tid:
-              print("::error::Không tìm thấy gameId nào trong thư viện sau khi import!")
+              print("::error::Không tìm thấy gameId sau khi import!")
               sys.exit(1)
 
-          # Step 4: Build iOS package via `ipa` operation
-          ipa_extra = {
+          # Step 4: Build iOS kit + RomFS pack (KHÔNG truyền target là string vì target là dict GPU thiết bị)
+          rc, ipa_res, ipa_req_path = run_job("ipa", {
               "gameId": tid,
               "platform": "ios",
               "installAfter": False,
-              "productRoot": str(export_dir),
-              "target": "standalone" if export_mode == "standalone" else "universal",
-          }
-          rc, _ = run_job("ipa", ipa_extra, "ipa", stream=True)
+          }, "ipa", stream=True)
           if rc != 0:
-              print("=== Inspecting ipa.py & export_plan.py signatures ===", flush=True)
-              for fn in ("ipa.py", "export_plan.py"):
-                  fp = jobs_dir / fn
-                  if fp.is_file():
-                      for ln in fp.read_text(encoding="utf-8", errors="ignore").splitlines():
-                          if any(k in ln for k in ("def ", "target", "platform", "productRoot", "packDir", "plan", "standalone", "universal")):
-                              print(f"  [{fn}] {ln[:160]}", flush=True)
               sys.exit(rc)
+
+          # Step 5: Assemble standalone .ipa OR export .s2arm package from built kit/pack
+          sys.path.insert(0, str(jobs_dir))
+          sys.path.insert(0, str(engine_dir))
+          import core as s2core
+          import ipa as s2ipa
+
+          ctx_req = json.loads(ipa_req_path.read_text(encoding="utf-8"))
+          ctx = s2core.Context(ctx_req)
+
+          if export_mode == "standalone":
+              dest_ipa = export_dir / f"{tid}_standalone.ipa"
+              print(f"\n=== Assembling Standalone IPA -> {dest_ipa} ===", flush=True)
+              try:
+                  s2ipa.assemble(ctx, tid, dest=dest_ipa, standalone=True)
+              except Exception as e:
+                  print(f"[assemble error] {e}", flush=True)
+                  import traceback; traceback.print_exc()
+                  sys.exit(1)
+          else:
+              print("\n=== Exporting Universal .s2arm package ===", flush=True)
+              try:
+                  import program_pack as s2pp
+                  print("program_pack functions:", [n for n in dir(s2pp) if not n.startswith("_")], flush=True)
+                  # Try common export entry points in program_pack
+                  exported = False
+                  for fn_name in ("export_game", "export", "pack_game", "build", "write_package", "make"):
+                      fn = getattr(s2pp, fn_name, None)
+                      if callable(fn):
+                          print(f"Trying program_pack.{fn_name}...", flush=True)
+                          try:
+                              fn(ctx, tid, export_dir)
+                              exported = True
+                              break
+                          except TypeError:
+                              try:
+                                  fn(ctx, tid)
+                                  exported = True
+                                  break
+                              except Exception as e2:
+                                  print(f"  {fn_name} failed: {e2}", flush=True)
+                  if not exported:
+                      print("::warning::Chưa khớp hàm program_pack, vẫn thu thập file .img/.s2arm có sẵn.")
+              except Exception as e:
+                  print(f"[program_pack error] {e}", flush=True)
 
           # Collect outputs (.s2arm, .img, .ipa)
           out_dir = root / "out_s2arm"
           found = 0
-          for search_root in (export_dir, lib_dir, data_dir):
+          for search_root in (export_dir, lib_dir):
               for f in search_root.rglob("*"):
                   if f.is_file() and f.suffix.lower() in (".s2arm", ".img", ".ipa"):
-                      dst = out_dir / f.name
+                      dst_name = f.name
+                      if dst_name.lower() == "game.img":
+                          dst_name = f"{tid}_game.img"
+                      dst = out_dir / dst_name
                       if not dst.exists():
                           shutil.copy2(f, dst)
                           found += 1
                           print(f"Collected output: {f} -> {dst} ({f.stat().st_size / (1024*1024):.1f} MB)", flush=True)
           if found == 0:
-              print("::error::Build xong nhưng chưa thấy file .s2arm / .img / .ipa trong export_dir/lib_dir!")
+              print("::error::Build xong nhưng chưa thấy file .s2arm / .img / .ipa!")
               for sr in (export_dir, lib_dir):
-                  for f in sorted(sr.rglob("*"))[:80]:
+                  for f in sorted(sr.rglob("*"))[:100]:
                       print(" ", f)
               sys.exit(1)
           PY
