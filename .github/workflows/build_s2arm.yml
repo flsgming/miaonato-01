@@ -247,8 +247,6 @@ jobs:
           test -n "$PROD_KEYS"
           export PROD_KEYS
 
-          S2A_PY="$(find "$ROOT/S2Arm.app/Contents" -type f -name "python3" -perm +111 2>/dev/null | head -n 1 || true)"
-          if [ -z "$S2A_PY" ]; then S2A_PY="$(command -v python3)"; fi
           JOBS_MAIN="$(find "$ROOT/S2Arm.app/Contents" -type f -path "*/pack/jobs/main.py" 2>/dev/null | head -n 1 || true)"
           test -n "$JOBS_MAIN"
           ENGINE_DIR="$(dirname "$(dirname "$(dirname "$JOBS_MAIN")")")"
@@ -256,14 +254,31 @@ jobs:
           RUNTIME_DIR="$(find "$RES_DIR" -maxdepth 2 -type d -iname "Runtime" 2>/dev/null | head -n 1 || true)"
           DEV_DIR="$(xcode-select -p 2>/dev/null || echo "/Applications/Xcode.app/Contents/Developer")"
 
-          echo "Bundled Python: $S2A_PY"
+          # Tìm Python tích hợp sẵn trong S2Arm.app (kể cả symlink python3 / python3.12)
+          S2A_PY="$(find "$ROOT/S2Arm.app/Contents" \( -type f -o -type l \) \( -name "python3" -o -name "python3.12" -o -name "python3.13" \) -perm +111 2>/dev/null | head -n 1 || true)"
+          if [ -z "$S2A_PY" ] || ! "$S2A_PY" -c "import PIL, fontTools" >/dev/null 2>&1; then
+            echo "Preparing dedicated .s2a_venv with S2Arm runtime requirements..."
+            python3 -m venv "$ROOT/.s2a_venv"
+            S2A_PY="$ROOT/.s2a_venv/bin/python3"
+            "$S2A_PY" -m pip install --no-cache-dir --upgrade pip
+            REQ_RT="$(find "$ROOT/S2Arm.app/Contents" -type f -name "requirements-runtime.txt" 2>/dev/null | head -n 1 || true)"
+            REQ_FN="$(find "$ROOT/S2Arm.app/Contents" -type f -path "*/pack/fonts/requirements.txt" 2>/dev/null | head -n 1 || true)"
+            if [ -n "$REQ_RT" ]; then "$S2A_PY" -m pip install --no-cache-dir -r "$REQ_RT"; fi
+            if [ -n "$REQ_FN" ]; then "$S2A_PY" -m pip install --no-cache-dir -r "$REQ_FN"; fi
+            if [ -z "$REQ_RT" ]; then
+              "$S2A_PY" -m pip install --no-cache-dir requests lz4 "capstone>=5,<6" fonttools pycryptodome zstandard pillow
+            fi
+          fi
+          export S2A_PYTHON="$S2A_PY"
+
+          echo "S2A_PYTHON: $S2A_PY"
           echo "Engine dir: $ENGINE_DIR"
           echo "Resources dir: $RES_DIR"
           echo "Runtime dir: ${RUNTIME_DIR:-none}"
           echo "Developer dir: $DEV_DIR"
 
           mkdir -p "$ROOT/s2arm_lib" "$ROOT/s2arm_data" "$ROOT/s2arm_export"
-          export S2A_PY ENGINE_DIR RES_DIR RUNTIME_DIR DEV_DIR JOBS_MAIN
+          export S2A_PY S2A_PYTHON ENGINE_DIR RES_DIR RUNTIME_DIR DEV_DIR JOBS_MAIN
 
           "$S2A_PY" - <<'PY'
           import ast, json, os, re, shutil, subprocess, sys, uuid
@@ -298,6 +313,7 @@ jobs:
               env["PYTHONPATH"] = str(engine_dir)
               env["PYTHONUTF8"] = "1"
               env["S2A_BANNER_FETCH"] = "0"
+              env["S2A_PYTHON"] = os.environ["S2A_PYTHON"]
               if runtime_dir:
                   bin_dir = str(Path(runtime_dir) / "bin")
                   if os.path.isdir(bin_dir):
